@@ -1,0 +1,160 @@
+cmake_minimum_required(VERSION 3.21)
+project(CXAndroidEmulator VERSION 0.1.0 LANGUAGES C)
+
+include(CTest)
+
+set(XXEMUL_ENABLE_DEX ON)
+if(NOT DEFINED XXEMUL_PLATFORMS)
+    set(XXEMUL_PLATFORMS elf)
+endif()
+if(NOT DEFINED XXEMUL_ARCHITECTURES)
+    set(XXEMUL_ARCHITECTURES x86,arm,mips)
+endif()
+
+include("../CXEmulator/cmake/RetroFrontend.cmake")
+cx_retro_frontends(CXAndroidEmulator "${CMAKE_CURRENT_SOURCE_DIR}/src/guest.c")
+target_compile_definitions(CXAndroidEmulator_guest PUBLIC CX_RETRO_NATIVE=1 CX_NATIVE_ANDROID=1)
+
+set(android_host "${CMAKE_CURRENT_SOURCE_DIR}/src/android_host")
+if(NOT EXISTS "${android_host}/android_host.c")
+    set(android_host "${CMAKE_CURRENT_SOURCE_DIR}/../XAPKEmul/src")
+endif()
+target_sources(CXAndroidEmulator_guest PRIVATE "${android_host}/android_host.c" "${android_host}/native_host.c")
+target_include_directories(CXAndroidEmulator_guest PRIVATE "${android_host}")
+if(WIN32)
+    enable_language(CXX)
+    target_sources(CXAndroidEmulator_guest PRIVATE src/android_text_win.cpp)
+    target_compile_definitions(CXAndroidEmulator_guest PUBLIC CX_ANDROID_PIXEL_RENDERER=1)
+    target_compile_features(CXAndroidEmulator_guest PRIVATE cxx_std_11)
+    target_link_libraries(CXAndroidEmulator_guest PUBLIC dwrite d2d1 windowscodecs ole32)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fonts")
+    configure_file(assets/fonts/Roboto-Regular.ttf "${CMAKE_CURRENT_BINARY_DIR}/fonts/Roboto-Regular.ttf" COPYONLY)
+    configure_file(assets/fonts/LICENSE-Roboto.txt "${CMAKE_CURRENT_BINARY_DIR}/fonts/LICENSE-Roboto.txt" COPYONLY)
+    install(FILES assets/fonts/Roboto-Regular.ttf assets/fonts/LICENSE-Roboto.txt
+        DESTINATION "${CMAKE_INSTALL_BINDIR}/fonts")
+endif()
+
+if(BUILD_TESTING)
+    if(WIN32)
+        add_executable(CXAndroidTextTests tests/test_android_text_win.c)
+        target_include_directories(CXAndroidTextTests PRIVATE src)
+        target_link_libraries(CXAndroidTextTests PRIVATE CXAndroidEmulator_guest)
+        add_test(NAME CXAndroidEmulator.ShapedText COMMAND CXAndroidTextTests "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Roboto-Regular.ttf")
+    endif()
+    add_executable(CXAndroidDirectionTests tests/test_android_direction.c)
+    target_compile_features(CXAndroidDirectionTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.Direction COMMAND CXAndroidDirectionTests)
+    add_executable(CXAndroidLocaleLayoutTests tests/test_android_locale_layout.c)
+    target_include_directories(CXAndroidLocaleLayoutTests PRIVATE "${android_host}")
+    target_link_libraries(CXAndroidLocaleLayoutTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidLocaleLayoutTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.LocaleLayout COMMAND CXAndroidLocaleLayoutTests)
+    add_executable(CXAndroidWordWrapTests tests/test_android_wordwrap.c)
+    target_include_directories(CXAndroidWordWrapTests PRIVATE "${android_host}")
+    target_link_libraries(CXAndroidWordWrapTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidWordWrapTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.WordWrap COMMAND CXAndroidWordWrapTests)
+endif()
+
+set(CXANDROID_TEXTVIEW_TEST_APK "F:/xxfclib_samples/android/programmatic-controls/programmatic-controls.apk"
+    CACHE FILEPATH "Optional APK fixture for the Android GUI TextView frame test")
+set(CXANDROID_XML_TEST_APK "F:/xxfclib_samples/android/hello-display/hello-display.apk"
+    CACHE FILEPATH "Optional APK fixture for Android XML resource tests")
+set(CXANDROID_ADVANCED_TEST_APK "F:/xxfclib_samples/android/advanced-controls/advanced-controls.apk"
+    CACHE FILEPATH "Optional APK fixture for qualified resources and additional controls")
+set(CXANDROID_STYLED_TEST_APK "F:/xxfclib_samples/android/styled-controls/styled-controls.apk"
+    CACHE FILEPATH "Optional APK fixture for styled Android controls")
+set(CXANDROID_MEASURED_TEST_APK "F:/xxfclib_samples/android/measured-controls/measured-controls.apk"
+    CACHE FILEPATH "Optional APK fixture for Android layout measurement")
+set(CXANDROID_MEASURED_COMPACT_TEST_APK "F:/xxfclib_samples/android/measured-controls/measured-controls-compact.apk"
+    CACHE FILEPATH "Optional compact APK fixture for Android text clipping")
+set(CXANDROID_TYPOGRAPHY_TEST_APK "F:/xxfclib_samples/android/measured-controls/measured-controls-typography.apk"
+    CACHE FILEPATH "Optional APK fixture for Android RTL layouts and margins")
+set(CXANDROID_SHAPING_TEST_APK "F:/xxfclib_samples/android/shaping-controls/shaping-controls.apk"
+    CACHE FILEPATH "Optional APK fixture for Unicode shaping and direction")
+if(WIN32 AND BUILD_TESTING AND EXISTS "${CXANDROID_SHAPING_TEST_APK}")
+    add_executable(CXAndroidShapingTests tests/test_android_shaping.c)
+    target_link_libraries(CXAndroidShapingTests PRIVATE CXAndroidEmulator_guest)
+    add_test(NAME CXAndroidEmulator.ShapingControls COMMAND CXAndroidShapingTests "${CXANDROID_SHAPING_TEST_APK}")
+endif()
+if(BUILD_TESTING AND EXISTS "${CXANDROID_TYPOGRAPHY_TEST_APK}")
+    add_executable(CXAndroidRtlMarginTests tests/test_android_rtl_margins.c)
+    target_link_libraries(CXAndroidRtlMarginTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidRtlMarginTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.RtlMargins COMMAND CXAndroidRtlMarginTests "${CXANDROID_TYPOGRAPHY_TEST_APK}")
+endif()
+if(BUILD_TESTING AND EXISTS "${CXANDROID_MEASURED_TEST_APK}" AND EXISTS "${CXANDROID_MEASURED_COMPACT_TEST_APK}")
+    add_executable(CXAndroidMeasuredTests tests/test_android_measured.c)
+    target_link_libraries(CXAndroidMeasuredTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidMeasuredTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.MeasuredControls
+        COMMAND CXAndroidMeasuredTests "${CXANDROID_MEASURED_TEST_APK}" "${CXANDROID_MEASURED_COMPACT_TEST_APK}")
+endif()
+set(CXANDROID_NATIVE_TEST_DIR "F:/xxfclib_samples/android/native-abis"
+    CACHE PATH "Optional directory containing the Android native ABI test APKs")
+if(BUILD_TESTING AND EXISTS "${CXANDROID_XML_TEST_APK}")
+    add_executable(CXAndroidResourceTests ../_mylibs/xxfclib/tests/test_apk_layout_resources.c)
+    target_link_libraries(CXAndroidResourceTests PRIVATE xxfclib::xxfclib)
+    target_compile_features(CXAndroidResourceTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.XMLResources
+        COMMAND CXAndroidResourceTests "${CXANDROID_XML_TEST_APK}")
+    if(EXISTS "${CXANDROID_ADVANCED_TEST_APK}")
+        add_test(NAME CXAndroidEmulator.ResourceConfigurations
+            COMMAND CXAndroidResourceTests "${CXANDROID_XML_TEST_APK}" "${CXANDROID_ADVANCED_TEST_APK}")
+        if(EXISTS "${CXANDROID_STYLED_TEST_APK}")
+            add_test(NAME CXAndroidEmulator.StyleResources
+                COMMAND CXAndroidResourceTests "${CXANDROID_XML_TEST_APK}" "${CXANDROID_ADVANCED_TEST_APK}" "${CXANDROID_STYLED_TEST_APK}")
+            add_executable(CXAndroidStyledTests tests/test_android_styled.c)
+            target_link_libraries(CXAndroidStyledTests PRIVATE CXAndroidEmulator_guest)
+            target_compile_features(CXAndroidStyledTests PRIVATE c_std_11)
+            add_test(NAME CXAndroidEmulator.StyledControls
+                COMMAND CXAndroidStyledTests "${CXANDROID_STYLED_TEST_APK}")
+            find_package(Python3 QUIET COMPONENTS Interpreter)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME CXAndroidEmulator.MalformedStyleResources
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../_mylibs/xxfclib/tests/test_apk_resources_malformed.py"
+                            "$<TARGET_FILE:CXAndroidResourceTests>" "${CXANDROID_STYLED_TEST_APK}")
+            endif()
+        endif()
+        add_executable(CXAndroidAdvancedTests tests/test_android_advanced.c)
+        target_link_libraries(CXAndroidAdvancedTests PRIVATE CXAndroidEmulator_guest)
+        target_compile_features(CXAndroidAdvancedTests PRIVATE c_std_11)
+        add_test(NAME CXAndroidEmulator.AdvancedControls
+            COMMAND CXAndroidAdvancedTests "${CXANDROID_ADVANCED_TEST_APK}")
+    endif()
+    add_executable(CXAndroidXMLViewTests tests/test_android_xml_views.c)
+    target_link_libraries(CXAndroidXMLViewTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidXMLViewTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.XMLControls
+        COMMAND CXAndroidXMLViewTests "${CXANDROID_XML_TEST_APK}")
+    add_executable(CXAndroidDexStringTests tests/test_dex_string.c)
+    target_link_libraries(CXAndroidDexStringTests PRIVATE xxemul::xxemul)
+    target_compile_features(CXAndroidDexStringTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.DexString
+        COMMAND CXAndroidDexStringTests "${CXANDROID_XML_TEST_APK}")
+endif()
+if(BUILD_TESTING AND EXISTS "${CXANDROID_TEXTVIEW_TEST_APK}")
+    add_executable(CXAndroidEmulatorViewTests tests/test_android_views.c)
+    target_link_libraries(CXAndroidEmulatorViewTests PRIVATE CXAndroidEmulator_guest)
+    target_compile_features(CXAndroidEmulatorViewTests PRIVATE c_std_11)
+    add_test(NAME CXAndroidEmulator.ButtonClick
+        COMMAND CXAndroidEmulatorViewTests "${CXANDROID_TEXTVIEW_TEST_APK}")
+endif()
+if(BUILD_TESTING AND TARGET CXAndroidEmulatorGUI AND EXISTS "${CXANDROID_TEXTVIEW_TEST_APK}")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME CXAndroidEmulator.TextViewFrame
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gui_textview.py"
+                    "$<TARGET_FILE:CXAndroidEmulatorGUI>" "${CXANDROID_TEXTVIEW_TEST_APK}")
+        set_tests_properties(CXAndroidEmulator.TextViewFrame PROPERTIES TIMEOUT 90)
+    endif()
+endif()
+if(BUILD_TESTING AND TARGET CXAndroidEmulatorGUI AND EXISTS "${CXANDROID_NATIVE_TEST_DIR}/test_gui.py")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME CXAndroidEmulator.NativeABIs
+            COMMAND "${Python3_EXECUTABLE}" "${CXANDROID_NATIVE_TEST_DIR}/test_gui.py"
+                    --gui "$<TARGET_FILE:CXAndroidEmulatorGUI>")
+        set_tests_properties(CXAndroidEmulator.NativeABIs PROPERTIES TIMEOUT 360)
+    endif()
+endif()
