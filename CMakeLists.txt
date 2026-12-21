@@ -11,7 +11,13 @@ if(NOT DEFINED XXEMUL_ARCHITECTURES)
     set(XXEMUL_ARCHITECTURES x86,arm,mips)
 endif()
 
-include("../CXEmulator/cmake/RetroFrontend.cmake")
+set(_cx_frontend_dir "${CMAKE_CURRENT_SOURCE_DIR}/dep/CXEmulator")
+if(NOT EXISTS "${_cx_frontend_dir}/cmake/RetroFrontend.cmake")
+    set(_cx_frontend_dir "${CMAKE_CURRENT_SOURCE_DIR}/../CXEmulator")
+endif()
+set(CX_EMULATOR_DIR "${_cx_frontend_dir}" CACHE PATH "Directory containing the shared CXEmulator front end")
+unset(_cx_frontend_dir)
+include("${CX_EMULATOR_DIR}/cmake/RetroFrontend.cmake")
 cx_retro_frontends(CXAndroidEmulator "${CMAKE_CURRENT_SOURCE_DIR}/src/guest.c")
 target_compile_definitions(CXAndroidEmulator_guest PUBLIC CX_RETRO_NATIVE=1 CX_NATIVE_ANDROID=1)
 
@@ -92,8 +98,9 @@ if(BUILD_TESTING AND EXISTS "${CXANDROID_MEASURED_TEST_APK}" AND EXISTS "${CXAND
 endif()
 set(CXANDROID_NATIVE_TEST_DIR "F:/xxfclib_samples/android/native-abis"
     CACHE PATH "Optional directory containing the Android native ABI test APKs")
-if(BUILD_TESTING AND EXISTS "${CXANDROID_XML_TEST_APK}")
-    add_executable(CXAndroidResourceTests ../_mylibs/xxfclib/tests/test_apk_layout_resources.c)
+set(apk_resource_test "${CX_RETRO_LIBRARIES}/xxfclib/tests/test_apk_layout_resources.c")
+if(BUILD_TESTING AND EXISTS "${CXANDROID_XML_TEST_APK}" AND EXISTS "${apk_resource_test}")
+    add_executable(CXAndroidResourceTests "${apk_resource_test}")
     target_link_libraries(CXAndroidResourceTests PRIVATE xxfclib::xxfclib)
     target_compile_features(CXAndroidResourceTests PRIVATE c_std_11)
     add_test(NAME CXAndroidEmulator.XMLResources
@@ -112,7 +119,7 @@ if(BUILD_TESTING AND EXISTS "${CXANDROID_XML_TEST_APK}")
             find_package(Python3 QUIET COMPONENTS Interpreter)
             if(Python3_Interpreter_FOUND)
                 add_test(NAME CXAndroidEmulator.MalformedStyleResources
-                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../_mylibs/xxfclib/tests/test_apk_resources_malformed.py"
+                    COMMAND "${Python3_EXECUTABLE}" "${CX_RETRO_LIBRARIES}/xxfclib/tests/test_apk_resources_malformed.py"
                             "$<TARGET_FILE:CXAndroidResourceTests>" "${CXANDROID_STYLED_TEST_APK}")
             endif()
         endif()
