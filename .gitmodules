@@ -22,3 +22,6 @@
 [submodule "xxwidgets"]
 	path = dep/xxwidgets
 	url = https://github.com/horsicq/xxwidgets.git
+[submodule "xxvis"]
+	path = dep/xxvis
+	url = https://github.com/horsicq/xxvis.git
