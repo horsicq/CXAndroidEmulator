@@ -7,15 +7,18 @@ static int check_gravity(int rtl, unsigned gravity, unsigned expected_x)
 {
     guest_machine *g = calloc(1, sizeof(*g));
     CHECK(g);
+    CHECK(android_reserve_views(g, 2u));
     g->view_count = 2;
     g->views[0].kind = ANDROID_LINEAR; g->views[0].vertical = 1;
     g->views[0].rtl = rtl; g->views[0].gravity = gravity;
-    g->views[0].child_count = 1; g->views[0].children[0] = 2;
+    CHECK(android_view_child(&g->views[0], 2));
     g->views[1].reference = 2; g->views[1].kind = ANDROID_TEXT;
     g->views[1].width_mode = 2; g->views[1].width_px = 80;
     strcpy(g->views[1].text, "Hello");
     android_styled_layout(g, 0, 0, 0, 80, 25, 0);
     CHECK(g->views[1].x == expected_x);
+    android_view_free(&g->views[0]);
+    free(g->views);
     free(g);
     return 0;
 }

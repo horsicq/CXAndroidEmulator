@@ -7,10 +7,21 @@
 #include <xxfclib/io/xx_io.h>
 #include <xxfclib/memory/xx_memory.h>
 
+#include <xxfclib/fs/xx_fs.h>
+#include <xxfclib/strings/xx_string.h>
+#include <xxfclib/threads/xx_threads.h>
+
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #define DEX_ACC_STATIC 0x0008u
 #define ACTIVITY "Landroid/app/Activity;"
@@ -21,11 +32,11 @@
 
 enum launch_arguments { NO_ARGUMENTS, JAVA_ARGUMENTS, ACTIVITY_RECEIVER, ACTIVITY_BUNDLE };
 enum android_view_kind { ANDROID_TEXT = 1, ANDROID_BUTTON, ANDROID_LINEAR, ANDROID_EDIT, ANDROID_CHECKBOX,
-                         ANDROID_RADIO_GROUP, ANDROID_RADIO, ANDROID_TOGGLE, ANDROID_FRAME, ANDROID_SWITCH, ANDROID_SEEKBAR };
+                         ANDROID_RADIO_GROUP, ANDROID_RADIO, ANDROID_TOGGLE, ANDROID_FRAME, ANDROID_SWITCH, ANDROID_SEEKBAR, ANDROID_SCROLL };
 
 struct android_view {
-    uint32_t reference, listener, id, editable, parent, checked_id, children[16];
-    size_t child_count;
+    uint32_t reference, listener, id, editable, parent, checked_id, *children;
+    size_t child_count, child_capacity;
     enum android_view_kind kind;
     int vertical, checked, minimum, maximum, progress;
     uint32_t foreground, background, foreground_id, background_id;
@@ -38,7 +49,13 @@ struct android_view {
     unsigned x, y, width, height, track_start, track_end;
     char text[1024];
     char text_on[1024], text_off[1024];
+    int scroll_y, scroll_range; /* ANDROID_SCROLL */
+    int action; /* a view of the document picker, not of the guest */
+    char *path;
+    struct { uint64_t key; int value; } measured[2]; /* last text size, by direction */
 };
+
+struct app_state;
 
 struct launch_method {
     size_t index;
@@ -61,8 +78,8 @@ struct guest_machine {
     int exit_code;
     guest_result state;
     char error[512];
-    struct android_view views[16];
-    size_t view_count;
+    struct android_view *views;
+    size_t view_count, view_capacity, view_hint;
     uint32_t content_view;
     uint8_t view_cells[80u * 25u * 2u];
     uint32_t view_foreground[80u * 25u], view_background[80u * 25u];
@@ -73,8 +90,9 @@ struct guest_machine {
     int pointer_x, pointer_y;
     uint32_t pressed_view, focused_view;
     int edit_select_all;
-    struct { uint32_t reference; char text[2048]; } builders[128];
-    size_t builder_count;
+    struct app_state *app;
+    uint32_t scroll_view; /* dragged */
+    int scroll_from;
     char *apk_path;
     xx_apk_resource_config resource_config;
     uint32_t theme_id;
@@ -83,22 +101,95 @@ struct guest_machine {
 
 static size_t android_text_view_index(const guest_machine *guest, uint32_t reference)
 {
-    for (size_t i = 0; i < guest->view_count; ++i)
-        if (guest->views[i].reference == reference) return i;
+    /* Trees are walked in the order in which they were made. */
+    size_t hint = guest->view_hint;
+    if (!reference) return SIZE_MAX;
+    for (size_t n = 0; n < guest->view_count; ++n) {
+        size_t i = hint + n < guest->view_count ? hint + n : (hint + n) % guest->view_count;
+        if (guest->views[i].reference != reference) continue;
+        ((guest_machine *)guest)->view_hint = i;
+        return i;
+    }
     return SIZE_MAX;
+}
+
+static int android_reserve_views(guest_machine *guest, size_t count)
+{
+    size_t capacity = guest->view_capacity ? guest->view_capacity : 16u;
+    struct android_view *views;
+    if (count > 65536u) return 0;
+    while (capacity < count) capacity *= 2u;
+    if (capacity == guest->view_capacity) return 1;
+    views = realloc(guest->views, capacity * sizeof(*views));
+    if (!views) return 0;
+    memset(views + guest->view_capacity, 0, (capacity - guest->view_capacity) * sizeof(*views));
+    guest->views = views;
+    guest->view_capacity = capacity;
+    return 1;
+}
+
+static size_t android_view_new(guest_machine *guest, uint32_t reference)
+{
+    size_t index = 0;
+    while (index < guest->view_count && guest->views[index].reference) ++index;
+    if (index == guest->view_count) {
+        if (!android_reserve_views(guest, index + 1u)) return SIZE_MAX;
+        ++guest->view_count;
+    }
+    memset(&guest->views[index], 0, sizeof(guest->views[index]));
+    guest->views[index].reference = reference;
+    return index;
+}
+
+static void android_view_free(struct android_view *view)
+{
+    free(view->children);
+    free(view->path);
+    memset(view, 0, sizeof(*view));
+}
+
+static int android_view_child(struct android_view *parent, uint32_t child)
+{
+    if (parent->child_count == parent->child_capacity) {
+        size_t capacity = parent->child_capacity ? parent->child_capacity * 2u : 8u;
+        uint32_t *children = realloc(parent->children, capacity * sizeof(*children));
+        if (!children) return 0;
+        parent->children = children;
+        parent->child_capacity = capacity;
+    }
+    parent->children[parent->child_count++] = child;
+    return 1;
+}
+
+static int android_view_attach(guest_machine *guest, uint32_t parent, uint32_t child)
+{
+    size_t p = android_text_view_index(guest, parent), c = android_text_view_index(guest, child);
+    if (p == SIZE_MAX || c == SIZE_MAX || !android_view_child(&guest->views[p], child)) return 0;
+    guest->views[c].parent = parent;
+    return 1;
+}
+
+/* Text longer than a view holds ends at a whole character. */
+static void android_view_text(struct android_view *view, const char *text)
+{
+    size_t length = strlen(text);
+    if (length >= sizeof(view->text)) {
+        length = sizeof(view->text) - 1u;
+        while (length && ((unsigned char)text[length] & 0xc0u) == 0x80u) --length;
+    }
+    memcpy(view->text, text, length);
+    view->text[length] = 0;
+}
+
+static int android_container(const struct android_view *view)
+{
+    return view->kind == ANDROID_LINEAR || view->kind == ANDROID_RADIO_GROUP || view->kind == ANDROID_FRAME || view->kind == ANDROID_SCROLL;
 }
 
 static size_t android_editable_index(const guest_machine *guest, uint32_t reference)
 {
     for (size_t i = 0; i < guest->view_count; ++i)
         if (guest->views[i].editable == reference && reference) return i;
-    return SIZE_MAX;
-}
-
-static size_t android_builder_index(const guest_machine *guest, uint32_t reference)
-{
-    for (size_t i = 0; i < guest->builder_count; ++i)
-        if (guest->builders[i].reference == reference) return i;
     return SIZE_MAX;
 }
 
@@ -333,7 +424,7 @@ static xxemul_status android_inflate_layout(guest_machine *guest, uint32_t layou
     if (!xx_apk_resolve_resource_string_for_config(&apk, layout_id, &guest->resource_config, path, sizeof(path)) ||
         strncmp(path, "res/layout/", 11u) || !xx_zip_read_file(&apk.zip, path, 1024u * 1024u, &xml, &xml_size, NULL) ||
         !xx_apk_visit_binary_xml(xml, xml_size, android_layout_element, &reader) || reader.depth || !reader.count ||
-        guest->view_count + reader.count > 16u) goto done;
+        !android_reserve_views(guest, guest->view_count + reader.count)) goto done;
     old_count = guest->view_count;
     for (size_t i = 0; i < reader.count; ++i) {
         struct android_layout_node *node = &reader.nodes[i];
@@ -373,7 +464,7 @@ static xxemul_status android_inflate_layout(guest_machine *guest, uint32_t layou
         if (node->parent >= 0) {
             struct android_view *parent = &guest->views[old_count + (size_t)node->parent];
             view->parent = parent->reference;
-            parent->children[parent->child_count++] = view->reference;
+            if (!android_view_child(parent, view->reference)) { guest->view_count = old_count; status = XXEMUL_STATUS_OUT_OF_MEMORY; goto done; }
         }
     }
     for (size_t i = old_count; i < guest->view_count; ++i) {
@@ -479,10 +570,15 @@ static void write_string(guest_machine *guest, int stream, const char *text)
     write_bytes(guest, stream, start, (size_t)(end - start));
 }
 
+static xxemul_status android_notify(guest_machine *guest, uint32_t listener, const char *name,
+                                    const char *prototype, const uint32_t *args, size_t count);
+static xxemul_status android_log(guest_machine *guest, xxemul_dex_vm *vm, const xxemul_dex_method_info *method, const uint32_t *words, xxemul_dex_value *result);
+#include "android_app.inc"
+
 static xxemul_status read_static_field(void *context, const char *owner, const char *name, const char *descriptor, uint64_t *value)
 {
     guest_machine *guest = context;
-    if (strcmp(owner, "Ljava/lang/System;") || strcmp(descriptor, PRINT_STREAM)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    if (strcmp(owner, "Ljava/lang/System;") || strcmp(descriptor, PRINT_STREAM)) return app_static_field(guest, owner, name, value);
     if (!strcmp(name, "out")) *value = guest->stdout_ref;
     else if (!strcmp(name, "err")) *value = guest->stderr_ref;
     else return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
@@ -547,17 +643,21 @@ static xxemul_status android_external(void *context, xxemul_dex_vm *vm, const xx
 {
     guest_machine *guest = context;
     const char *selector = method->selector;
+    int handled;
+    xxemul_status app_status = app_external(guest, method, words, count, result, &handled);
+    if (handled) return app_status;
     if ((!strcmp(selector, "Landroid/widget/TextView;-><init>(Landroid/content/Context;)V") ||
          !strcmp(selector, "Landroid/widget/Button;-><init>(Landroid/content/Context;)V") ||
-         !strcmp(selector, "Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V")) && count == 2) {
+         !strcmp(selector, "Landroid/widget/LinearLayout;-><init>(Landroid/content/Context;)V") ||
+         !strcmp(selector, "Landroid/widget/ScrollView;-><init>(Landroid/content/Context;)V")) && count == 2) {
         size_t index = android_text_view_index(guest, words[0]);
         if (!words[0] || !words[1]) return XXEMUL_STATUS_INVALID_ARGUMENT;
         if (index == SIZE_MAX) {
-            if (guest->view_count == sizeof(guest->views) / sizeof(guest->views[0])) return XXEMUL_STATUS_LIMIT_REACHED;
-            index = guest->view_count++;
-            guest->views[index].reference = words[0];
+            index = android_view_new(guest, words[0]);
+            if (index == SIZE_MAX) return XXEMUL_STATUS_LIMIT_REACHED;
         }
         guest->views[index].kind = !strcmp(method->class_descriptor, "Landroid/widget/LinearLayout;") ? ANDROID_LINEAR :
+                                   !strcmp(method->class_descriptor, "Landroid/widget/ScrollView;") ? ANDROID_SCROLL :
                                    !strcmp(method->class_descriptor, "Landroid/widget/Button;") ? ANDROID_BUTTON : ANDROID_TEXT;
         result->kind = XXEMUL_DEX_VALUE_VOID;
         return XXEMUL_STATUS_OK;
@@ -568,13 +668,8 @@ static xxemul_status android_external(void *context, xxemul_dex_vm *vm, const xx
          !strcmp(selector, "Landroid/widget/CheckBox;->setText(Ljava/lang/CharSequence;)V")) && count == 2) {
         size_t index = android_text_view_index(guest, words[0]);
         const char *text = words[1] ? xxemul_dex_vm_get_string(vm, words[1]) : "";
-        size_t length;
-        if (index == SIZE_MAX || !text) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        length = strlen(text);
-        if (guest->views[index].kind == ANDROID_LINEAR || guest->views[index].kind == ANDROID_RADIO_GROUP ||
-            guest->views[index].kind == ANDROID_FRAME) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        if (length >= sizeof(guest->views[index].text)) return XXEMUL_STATUS_LIMIT_REACHED;
-        memcpy(guest->views[index].text, text, length + 1u);
+        if (index == SIZE_MAX || !text || android_container(&guest->views[index])) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        android_view_text(&guest->views[index], text);
         result->kind = XXEMUL_DEX_VALUE_VOID;
         return XXEMUL_STATUS_OK;
     }
@@ -632,49 +727,6 @@ static xxemul_status android_external(void *context, xxemul_dex_vm *vm, const xx
         result->kind = XXEMUL_DEX_VALUE_WORD; result->value = guest->views[index].checked_id ? guest->views[index].checked_id : UINT32_MAX;
         return XXEMUL_STATUS_OK;
     }
-    if (!strcmp(selector, "Ljava/lang/StringBuilder;-><init>()V") && count == 1) {
-        size_t index = android_builder_index(guest, words[0]);
-        if (!words[0]) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        if (index == SIZE_MAX) {
-            if (guest->builder_count == sizeof(guest->builders) / sizeof(guest->builders[0])) return XXEMUL_STATUS_LIMIT_REACHED;
-            index = guest->builder_count++;
-            guest->builders[index].reference = words[0];
-        }
-        guest->builders[index].text[0] = 0;
-        result->kind = XXEMUL_DEX_VALUE_VOID;
-        return XXEMUL_STATUS_OK;
-    }
-    if (!strcmp(selector, "Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;") && count == 2) {
-        size_t index = android_builder_index(guest, words[0]);
-        const char *part = words[1] ? xxemul_dex_vm_get_string(vm, words[1]) : "null";
-        size_t used, length;
-        if (index == SIZE_MAX || !part) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        used = strlen(guest->builders[index].text); length = strlen(part);
-        if (length >= sizeof(guest->builders[index].text) - used) return XXEMUL_STATUS_LIMIT_REACHED;
-        memcpy(guest->builders[index].text + used, part, length + 1u);
-        result->kind = XXEMUL_DEX_VALUE_OBJECT; result->value = words[0];
-        return XXEMUL_STATUS_OK;
-    }
-    if (!strcmp(selector, "Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;") && count == 2) {
-        size_t index = android_builder_index(guest, words[0]);
-        char number[32]; size_t used, length;
-        if (index == SIZE_MAX) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        snprintf(number, sizeof(number), "%" PRId32, signed_word(words[1]));
-        used = strlen(guest->builders[index].text); length = strlen(number);
-        if (length >= sizeof(guest->builders[index].text) - used) return XXEMUL_STATUS_LIMIT_REACHED;
-        memcpy(guest->builders[index].text + used, number, length + 1u);
-        result->kind = XXEMUL_DEX_VALUE_OBJECT; result->value = words[0]; return XXEMUL_STATUS_OK;
-    }
-    if (!strcmp(selector, "Ljava/lang/StringBuilder;->toString()Ljava/lang/String;") && count == 1) {
-        size_t index = android_builder_index(guest, words[0]);
-        uint32_t reference;
-        xxemul_status status;
-        if (index == SIZE_MAX) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        status = xxemul_dex_vm_new_string(vm, guest->builders[index].text, &reference);
-        if (status != XXEMUL_STATUS_OK) return status;
-        result->kind = XXEMUL_DEX_VALUE_OBJECT; result->value = reference;
-        return XXEMUL_STATUS_OK;
-    }
     if (!strcmp(selector, "Landroid/widget/LinearLayout;->setOrientation(I)V") && count == 2) {
         size_t index = android_text_view_index(guest, words[0]);
         if (index == SIZE_MAX || guest->views[index].kind != ANDROID_LINEAR || words[1] > 1u) return XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -682,17 +734,29 @@ static xxemul_status android_external(void *context, xxemul_dex_vm *vm, const xx
         result->kind = XXEMUL_DEX_VALUE_VOID;
         return XXEMUL_STATUS_OK;
     }
-    if (!strcmp(selector, "Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V") && count == 2) {
+    if ((!strcmp(selector, "Landroid/widget/LinearLayout;->removeAllViews()V") ||
+         !strcmp(selector, "Landroid/view/ViewGroup;->removeAllViews()V")) && count == 1) {
+        size_t index = android_text_view_index(guest, words[0]);
+        if (index == SIZE_MAX || !android_container(&guest->views[index])) return XXEMUL_STATUS_INVALID_ARGUMENT;
+        for (size_t i = 0; i < guest->views[index].child_count; ++i) {
+            size_t child = android_text_view_index(guest, guest->views[index].children[i]);
+            if (child != SIZE_MAX) guest->views[child].parent = 0;
+        }
+        guest->views[index].child_count = 0;
+        result->kind = XXEMUL_DEX_VALUE_VOID;
+        return XXEMUL_STATUS_OK;
+    }
+    if ((!strcmp(selector, "Landroid/widget/LinearLayout;->addView(Landroid/view/View;)V") ||
+         !strcmp(selector, "Landroid/widget/ScrollView;->addView(Landroid/view/View;)V") ||
+         !strcmp(selector, "Landroid/view/ViewGroup;->addView(Landroid/view/View;)V")) && count == 2) {
         size_t index = android_text_view_index(guest, words[0]);
         size_t child = android_text_view_index(guest, words[1]);
-        if (index == SIZE_MAX || child == SIZE_MAX || index == child || guest->views[index].kind != ANDROID_LINEAR ||
+        if (index == SIZE_MAX || child == SIZE_MAX || index == child || (guest->views[index].kind != ANDROID_LINEAR &&
+            (guest->views[index].kind != ANDROID_SCROLL || guest->views[index].child_count)) ||
             guest->views[child].parent) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
         for (size_t cursor = index; cursor != SIZE_MAX; cursor = android_text_view_index(guest, guest->views[cursor].parent))
             if (cursor == child) return XXEMUL_STATUS_INVALID_ARGUMENT;
-        if (guest->views[index].child_count == sizeof(guest->views[index].children) / sizeof(guest->views[index].children[0]))
-            return XXEMUL_STATUS_LIMIT_REACHED;
-        guest->views[index].children[guest->views[index].child_count++] = words[1];
-        guest->views[child].parent = words[0];
+        if (!android_view_attach(guest, words[0], words[1])) return XXEMUL_STATUS_OUT_OF_MEMORY;
         result->kind = XXEMUL_DEX_VALUE_VOID;
         return XXEMUL_STATUS_OK;
     }
@@ -783,7 +847,8 @@ static int android_relationship(void *context, const char *source, const char *d
          !strcmp(source, "Landroid/widget/ToggleButton;") || !strcmp(source, "Landroid/widget/Switch;")) && (!strcmp(destination, "Landroid/widget/Button;") ||
                                                         !strcmp(destination, "Landroid/widget/CompoundButton;"))) return 1;
     if (!strcmp(source, "Landroid/widget/RadioGroup;") && !strcmp(destination, "Landroid/widget/LinearLayout;")) return 1;
-    return xapkemul_android_host_relationship(context, source, destination);
+    int related = xapkemul_android_host_relationship(context, source, destination);
+    return related >= 0 ? related : app_relationship(source, destination);
 }
 
 static int configure_static(guest_machine *guest, size_t index)
@@ -892,8 +957,17 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
         return NULL;
     }
     guest->apk_path = malloc(strlen(options->path) + 1u);
-    if (!guest->apk_path) { free(guest); snprintf(error, error_size, "Out of memory"); return NULL; }
+    guest->app = calloc(1, sizeof(*guest->app));
+    if (!guest->apk_path || !guest->app) { free(guest->apk_path); free(guest->app); free(guest); snprintf(error, error_size, "Out of memory"); return NULL; }
     strcpy(guest->apk_path, options->path);
+    {   /* The document picker starts where the user works. */
+        char *directory = options->workdir ? app_copy(options->workdir) : xx_fs_path_dir(options->path);
+        guest->app->directory = app_copy(directory && *directory ? directory : ".");
+        if (options->workdir) free(directory);
+        else xx_str_free(directory);
+        guest->app->audio_clock_ms = app_now_ms();
+        if (!guest->app->directory) { snprintf(error, error_size, "Out of memory"); goto failed; }
+    }
     guest->density = options->resource_density == 0.0f ? 1.0 : options->resource_density;
     if (!(guest->density >= 0.25 && guest->density <= 4.0)) { snprintf(error, error_size, "Invalid density (expected 0.25 to 4.0)"); goto failed; }
     if (options->resource_density != 0.0f && !xx_apk_density_to_dpi(guest->density, &guest->resource_config.density)) { snprintf(error, error_size, "Invalid resource density"); goto failed; }
@@ -943,12 +1017,14 @@ guest_machine *guest_open(const guest_options *options, guest_output output, voi
             snprintf(error, error_size, "Cannot initialize APK native library inventory. %s", xxemul_status_string(status));
             goto failed;
         }
+        xapkemul_android_host_set_native_yield(guest->host, app_native_yield, guest);
         if (options->native_trace)
             xapkemul_android_host_set_native_trace(guest->host, options->native_trace, options->native_trace_context);
     }
     xapkemul_android_host_set_output(guest->host, output, context);
 
     xxemul_dex_vm_config config = {0};
+    config.max_heap_bytes = (size_t)512u * 1024u * 1024u; /* array elements take eight bytes each */
     config.external_callback = android_external;
     config.external_context = guest;
     config.intercept_callback = android_intercept;
@@ -993,6 +1069,9 @@ failed:
 void guest_close(guest_machine *guest)
 {
     if (!guest) return;
+    app_destroy(guest);
+    for (size_t i = 0; i < guest->view_count; ++i) android_view_free(&guest->views[i]);
+    free(guest->views);
     xxemul_dex_vm_destroy(guest->vm);
     xapkemul_android_host_destroy(guest->host);
     xxemul_dex_destroy(guest->program);
@@ -1004,8 +1083,18 @@ guest_result guest_run(guest_machine *guest, size_t instructions, uint64_t *exec
 {
     if (executed) *executed = 0;
     if (!guest) return GUEST_FAILED;
-    if (guest->state != GUEST_RUNNING) return guest->state;
-    if (!instructions) return GUEST_RUNNING;
+    if (guest->state != GUEST_RUNNING && guest->state != GUEST_WAITING) return guest->state;
+    if (!instructions) return guest->state;
+    if (guest->next_launch == guest->launch_count) {
+        uint64_t ran = 0;
+        int busy = app_run(guest, &ran);
+        if (executed) *executed = ran;
+        if (guest->state == GUEST_RUNNING && app_idle(guest)) guest->state = GUEST_EXITED;
+        else if (guest->state == GUEST_RUNNING && !busy) xx_thread_sleep(1);
+        /* Input is accepted while the background thread works. */
+        return guest->state == GUEST_WAITING && busy ? GUEST_RUNNING : guest->state;
+    }
+    guest->app->ui_slices = 0;
 
     const struct launch_method *launch = &guest->launches[guest->next_launch];
     uint32_t words[2] = {0};
@@ -1027,7 +1116,7 @@ guest_result guest_run(guest_machine *guest, size_t instructions, uint64_t *exec
         guest->state = GUEST_FAILED;
     } else if (++guest->next_launch == guest->launch_count) {
         guest->exit_code = result.value_kind == XXEMUL_DEX_VALUE_WORD ? signed_word((uint32_t)result.value) : 0;
-        guest->state = guest->interactive && !guest->smoke_test && guest->content_view ? GUEST_WAITING : GUEST_EXITED;
+        guest->state = guest->interactive && !guest->smoke_test && guest->content_view ? GUEST_WAITING : app_idle(guest) ? GUEST_EXITED : GUEST_RUNNING;
     }
     return guest->state;
 }
@@ -1059,9 +1148,18 @@ static struct android_measure android_draw_view(guest_machine *guest, size_t ind
     size_t x = left, y = top, max_x = left;
     const unsigned char *p;
     if (depth >= 16u || left >= 79u || top >= 25u) return measured;
-    if (view->kind == ANDROID_LINEAR || view->kind == ANDROID_RADIO_GROUP || view->kind == ANDROID_FRAME) {
-        int vertical = view->kind == ANDROID_FRAME || view->vertical;
-        for (size_t i = 0; i < view->child_count && x < 79u && y < 25u; ++i) {
+    if (android_container(view)) {
+        int vertical = view->kind == ANDROID_FRAME || view->kind == ANDROID_SCROLL || view->vertical;
+        /* Text rows cannot start above the view: a scrolled list skips rows. */
+        size_t outer = view->kind == ANDROID_LINEAR ? android_text_view_index(guest, view->parent) : SIZE_MAX;
+        size_t skip = outer != SIZE_MAX && guest->views[outer].kind == ANDROID_SCROLL ? (size_t)guest->views[outer].scroll_y / 38u : 0u;
+        if (view->kind == ANDROID_SCROLL) {
+            size_t only = view->child_count ? android_text_view_index(guest, view->children[0]) : SIZE_MAX;
+            size_t rows = only != SIZE_MAX ? guest->views[only].child_count : 0u, visible = (26u - top) / 2u;
+            view->scroll_range = rows > visible ? (int)(rows - visible) * 38 : 0;
+            if (view->scroll_y > view->scroll_range) view->scroll_y = view->scroll_range;
+        }
+        for (size_t i = skip; i < view->child_count && x < 79u && y < 25u; ++i) {
             size_t child = android_text_view_index(guest, view->children[i]);
             if (child != SIZE_MAX) {
                 struct android_measure m = android_draw_view(guest, child, x, y, depth + 1u);
@@ -1192,8 +1290,8 @@ static size_t android_natural(guest_machine *g, size_t index, int horizontal, un
 {
     const struct android_view *v = &g->views[index]; size_t result = 0;
     if (depth >= 16u) return 0;
-    if (v->kind == ANDROID_LINEAR || v->kind == ANDROID_RADIO_GROUP || v->kind == ANDROID_FRAME) {
-        int along = v->kind != ANDROID_FRAME && (horizontal != !!v->vertical);
+    if (android_container(v)) {
+        int along = v->kind != ANDROID_FRAME && v->kind != ANDROID_SCROLL && (horizontal != !!v->vertical);
         for (size_t i = 0; i < v->child_count; ++i) {
             size_t child = android_text_view_index(g, v->children[i]), n;
             if (child == SIZE_MAX) continue;
@@ -1225,8 +1323,8 @@ static size_t android_natural_height(guest_machine *g, size_t index, size_t widt
         const char *p=v->text; char line[80]; int more;
         result=0;
         do { (void)android_text_line(&p,width>80u?80u:width,v->single_line,line,&more); ++result; } while(more);
-    } else if(v->kind==ANDROID_LINEAR || v->kind==ANDROID_RADIO_GROUP || v->kind==ANDROID_FRAME) {
-        int vertical=v->kind==ANDROID_FRAME || v->vertical;
+    } else if(android_container(v)) {
+        int vertical=v->kind==ANDROID_FRAME || v->kind==ANDROID_SCROLL || v->vertical;
         for(size_t i=0;i<v->child_count;++i) {
             size_t child=android_text_view_index(g,v->children[i]), h, available;
             if(child==SIZE_MAX) continue;
@@ -1247,10 +1345,11 @@ static void android_styled_layout(guest_machine *g, size_t index, size_t left, s
     if (depth >= 16u || left >= 80u || top >= 25u || !width || !height) return;
     if (width > 80u-left) width=80u-left; if (height > 25u-top) height=25u-top;
     innerw = width > pl+pr ? width-pl-pr : 0u; innerh = height > pt+pb ? height-pt-pb : 0u;
-    if (v->kind == ANDROID_LINEAR || v->kind == ANDROID_RADIO_GROUP || v->kind == ANDROID_FRAME) {
-        int vertical = v->kind == ANDROID_FRAME || v->vertical;
+    if (android_container(v)) {
+        int vertical = v->kind == ANDROID_FRAME || v->kind == ANDROID_SCROLL || v->vertical;
         int main_size = (int)(vertical ? innerh : innerw), used = 0, cursor = 0;
-        int bases[16] = {0}; float total_weight = 0.0f, remaining_weight;
+        int *bases = calloc(v->child_count + 1u, sizeof(*bases)); float total_weight = 0.0f, remaining_weight;
+        if (!bases) return;
         for (size_t i=0; i<v->child_count; ++i) {
             size_t child=android_text_view_index(g,v->children[i]); size_t available, base;
             struct android_view *c;
@@ -1304,6 +1403,8 @@ static void android_styled_layout(guest_machine *g, size_t index, size_t left, s
             if(cx+cw>x1) cw=x1-cx; if(cy+ch>y1) ch=y1-cy;
             if(cw>0 && ch>0) android_styled_layout(g,child,(size_t)cx,(size_t)cy,(size_t)cw,(size_t)ch,depth+1u);
         }
+        free(bases);
+        v = &g->views[index];
     } else if (innerw && innerh) {
         size_t textleft=left+pl, texttop=top+pt;
         unsigned oldmatch=v->match_width; unsigned oldgravity=v->gravity;
@@ -1361,8 +1462,9 @@ static void android_paint_style(guest_machine *guest, size_t index, uint32_t fg,
 
 static void android_update_colors(guest_machine *g)
 {
-    xx_io_device *device = xx_io_file_open(g->apk_path, "rb"); xx_apk apk;
-    if (!device) return;
+    xx_io_device *device; xx_apk apk; size_t used = 0;
+    while (used < g->view_count && !g->views[used].foreground_id && !g->views[used].background_id) ++used;
+    if (used == g->view_count || !(device = xx_io_file_open(g->apk_path, "rb"))) return;
     xx_apk_init(&apk, device, 0);
     if (xx_apk_handle_base_info(xx_apk_to_format(&apk), NULL)) {
         for (size_t i=0; i<g->view_count; ++i) {
@@ -1468,7 +1570,8 @@ static xxemul_status android_notify(guest_machine *guest, uint32_t listener, con
             uint32_t words[4] = {listener, 0, 0, 0};
             xxemul_dex_result result;
             for (size_t n = 0; n < count; ++n) words[n + 1u] = args[n];
-            status = xxemul_dex_vm_invoke_with_limit(guest->vm, i, words, count + 1u, NATIVE_INSTRUCTION_LIMIT, &result);
+            status = xxemul_dex_vm_invoke_with_limit(guest->vm, i, words, count + 1u, APP_CALLBACK_LIMIT, &result);
+            if (status == XXEMUL_STATUS_HALTED && guest->state == GUEST_EXITED) return XXEMUL_STATUS_OK;
             if (status != XXEMUL_STATUS_OK) {
                 snprintf(guest->error, sizeof(guest->error), "Android callback failed at %s +0x%" PRIx32 ". %s", method->selector, result.pc, result.diagnostic);
                 guest->state = GUEST_FAILED;
@@ -1497,9 +1600,32 @@ static xxemul_status android_seek_to(guest_machine *guest, struct android_view *
     return android_notify(guest, view->listener, "onProgressChanged", "(Landroid/widget/SeekBar;IZ)V", args, 3u);
 }
 
+/* The scroll view under the pointer, if it has anything to scroll. */
+static size_t android_scroll_at(const guest_machine *guest)
+{
+    for (size_t i = guest->view_count; i-- > 0u;) {
+        const struct android_view *v = &guest->views[i];
+        if (v->kind == ANDROID_SCROLL && v->scroll_range > 0 && guest->pointer_x >= (int)v->x && guest->pointer_y >= (int)v->y &&
+            guest->pointer_x < (int)(v->x + v->width) && guest->pointer_y < (int)(v->y + v->height)) return i;
+    }
+    return SIZE_MAX;
+}
+
+static void android_scroll_by(struct android_view *view, int delta)
+{
+    view->scroll_y += delta;
+    if (view->scroll_y > view->scroll_range) view->scroll_y = view->scroll_range;
+    if (view->scroll_y < 0) view->scroll_y = 0;
+}
+
 xxemul_status guest_device_input(guest_machine *guest, const xxemul_input_event *event)
 {
     if (!guest || !event) return XXEMUL_STATUS_INVALID_ARGUMENT;
+    if (event->type == XXEMUL_INPUT_POINTER_WHEEL) {
+        size_t index = android_scroll_at(guest);
+        if (index != SIZE_MAX) android_scroll_by(&guest->views[index], -event->y * 48 / 120);
+        return XXEMUL_STATUS_OK;
+    }
     if (event->type == XXEMUL_INPUT_RESET) { guest->pressed_view = 0; guest->edit_select_all = 0; return XXEMUL_STATUS_OK; }
     if ((event->type == XXEMUL_INPUT_TEXT || event->type == XXEMUL_INPUT_KEY) && guest->state == GUEST_WAITING) {
         size_t index = android_text_view_index(guest, guest->focused_view);
@@ -1534,14 +1660,27 @@ xxemul_status guest_device_input(guest_machine *guest, const xxemul_input_event 
         active = android_text_view_index(guest, guest->pressed_view);
         if (active != SIZE_MAX && guest->views[active].kind == ANDROID_SEEKBAR)
             return android_seek_to(guest, &guest->views[active], event->x);
+        /* A press that moves drags the list instead of clicking in it. */
+        active = android_text_view_index(guest, guest->scroll_view);
+        if (active != SIZE_MAX) {
+            int moved = guest->scroll_from - event->y;
+            if (moved > 8 || moved < -8 || !guest->pressed_view) {
+                guest->pressed_view = 0;
+                guest->scroll_from = event->y;
+                android_scroll_by(&guest->views[active], moved);
+            }
+        }
         return XXEMUL_STATUS_OK;
     }
     if (event->type != XXEMUL_INPUT_POINTER_BUTTON || event->button != 1u || guest->state != GUEST_WAITING) return XXEMUL_STATUS_OK;
     if (event->pressed) {
+        size_t scroll = android_scroll_at(guest);
         guest->pressed_view = 0;
+        guest->scroll_view = scroll != SIZE_MAX ? guest->views[scroll].reference : 0u;
+        guest->scroll_from = guest->pointer_y;
         for (size_t i = guest->view_count; i-- > 0u;) {
             const struct android_view *v = &guest->views[i];
-            if ((v->clickable || (v->kind == ANDROID_BUTTON && v->listener) || v->kind == ANDROID_EDIT || v->kind == ANDROID_CHECKBOX ||
+            if ((v->clickable || (v->kind == ANDROID_BUTTON && (v->listener || v->action)) || v->kind == ANDROID_EDIT || v->kind == ANDROID_CHECKBOX ||
                  v->kind == ANDROID_RADIO || v->kind == ANDROID_TOGGLE || v->kind == ANDROID_SWITCH || v->kind == ANDROID_SEEKBAR) &&
                 guest->pointer_x >= (int)v->x && guest->pointer_y >= (int)v->y &&
                 guest->pointer_x < (int)(v->x + v->width) && guest->pointer_y < (int)(v->y + v->height)) {
@@ -1558,6 +1697,7 @@ xxemul_status guest_device_input(guest_machine *guest, const xxemul_input_event 
     }
     size_t index = android_text_view_index(guest, guest->pressed_view);
     guest->pressed_view = 0;
+    guest->scroll_view = 0;
     if (index == SIZE_MAX) return XXEMUL_STATUS_OK;
     struct android_view *view = &guest->views[index];
     if (view->kind == ANDROID_SEEKBAR) {
@@ -1568,6 +1708,8 @@ xxemul_status guest_device_input(guest_machine *guest, const xxemul_input_event 
         guest->pointer_x >= (int)(view->x + view->width) || guest->pointer_y >= (int)(view->y + view->height)) return XXEMUL_STATUS_OK;
     if (view->kind == ANDROID_EDIT) { guest->focused_view = view->reference; guest->edit_select_all = 0; return XXEMUL_STATUS_OK; }
     guest->focused_view = 0; guest->edit_select_all = 0;
+    guest->app->ui_slices = 0;
+    if (view->action) return app_picker_action(guest, index);
     if (view->kind == ANDROID_CHECKBOX) { view->checked = !view->checked; return XXEMUL_STATUS_OK; }
     if (view->kind == ANDROID_TOGGLE) { view->checked = !view->checked; return XXEMUL_STATUS_OK; }
     if (view->kind == ANDROID_SWITCH) {

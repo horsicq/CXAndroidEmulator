@@ -11,6 +11,7 @@ static int check_case(const char *text, size_t width, int single_line,
     struct android_view *view;
     size_t height;
     CHECK(g);
+    CHECK(android_reserve_views(g, 1u));
     g->view_count = 1;
     view = &g->views[0];
     view->kind = ANDROID_TEXT;
@@ -27,6 +28,7 @@ static int check_case(const char *text, size_t width, int single_line,
         for (size_t x = 0; x < width; ++x)
             CHECK(g->view_cells[(y * 80u + x) * 2u] == (x < len ? expected[y][x] : ' '));
     }
+    free(g->views);
     free(g);
     return 0;
 }

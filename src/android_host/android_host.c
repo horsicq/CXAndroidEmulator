@@ -97,6 +97,10 @@ void xapkemul_android_host_set_native_trace(xapkemul_android_host *host, void (*
 {
     if (host && host->native) xapkemul_native_host_set_trace(host->native, trace, context);
 }
+void xapkemul_android_host_set_native_yield(xapkemul_android_host *host, xxemul_status (*yield)(void *context), void *context)
+{
+    if (host && host->native) xapkemul_native_host_set_yield(host->native, yield, context);
+}
 xxemul_status xapkemul_android_host_load_library(xapkemul_android_host *host, const char *name)
 {
     return host && host->native ? xapkemul_native_host_load(host->native, name) : XXEMUL_STATUS_INVALID_ARGUMENT;
@@ -244,6 +248,7 @@ xxemul_status xapkemul_android_host_invoke(void *context, xxemul_dex_vm *vm, con
     if (!strcmp(selector, "Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V") && count == 1) {
         const char *name = xxemul_dex_vm_get_string(vm, words[0]);
         if (!name) return XXEMUL_STATUS_ADDRESS_FAULT;
+        xapkemul_native_host_set_vm(host->native, vm);
         return xapkemul_android_host_load_library(host, name);
     }
     if (method->access_flags & 0x100u) return xapkemul_native_host_invoke(host->native, vm, method, words, count, result);

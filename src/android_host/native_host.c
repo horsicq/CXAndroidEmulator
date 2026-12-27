@@ -1,6 +1,7 @@
 /* Android shared objects run in xxemul-owned guest memory. Imported Android
  * services and the small JNI subset below are explicit, bounded models. */
 #include "native_host.h"
+#include "native_libc.h"
 #include <xxemul/xxemul_elf.h>
 #include <xxfclib/formats/installer/apk/xx_apk.h>
 #include <xxfclib/io/xx_io.h>
@@ -12,7 +13,17 @@
 #include <string.h>
 
 #define NATIVE_LIBRARIES 16u
-#define NATIVE_IMPORTS 64u
+#define NATIVE_IMPORTS 256u
+/* An AArch64 library gets a C library model with its own heap. */
+#define NATIVE_A64_AUXILIARY (192u * 1024u * 1024u)
+#define NATIVE_A64_STACK (8u * 1024u * 1024u)
+#define NATIVE_A64_MEMORY (288u * 1024u * 1024u)
+#define NATIVE_A64_THUNKS 0x6000u
+#define NATIVE_A64_DATA 0x8000u
+#define NATIVE_A64_HEAP 0x10000u
+#define NATIVE_SLICE UINT64_C(4000000)
+/* Budget of one AArch64 call when nobody can stop it between slices. */
+#define NATIVE_A64_STEPS UINT64_C(4000000000)
 #define NATIVE_JNI_SLOTS 248u
 #define NATIVE_LIMIT (64u * 1024u * 1024u)
 #define NATIVE_ARGS 64u
@@ -23,6 +34,7 @@ typedef struct native_argument {
 typedef struct native_import {
     char name[64];
     uint64_t address;
+    int service; /* in the C library model, or -1 */
 } native_import;
 typedef struct native_module {
     char name[256];
@@ -33,6 +45,8 @@ typedef struct native_module {
     native_import imports[NATIVE_IMPORTS];
     size_t import_count, heap_used;
     uint64_t sentinel, jni, java_vm;
+    native_libc *libc; /* AArch64 only */
+    unsigned active; /* nested native_call depth */
     int ready;
 } native_module;
 struct xapkemul_native_host {
@@ -46,6 +60,9 @@ struct xapkemul_native_host {
     int trace;
     xapkemul_native_trace_fn trace_fn;
     void *trace_context;
+    xapkemul_native_yield_fn yield;
+    void *yield_context;
+    xxemul_dex_vm *vm;
 };
 
 /* Keep the existing preference order and consider the legacy MIPS ABIs last. */
@@ -83,6 +100,18 @@ void xapkemul_native_host_set_trace(xapkemul_native_host *host, xapkemul_native_
     if (!host) return;
     host->trace_fn = trace;
     host->trace_context = context;
+}
+
+void xapkemul_native_host_set_yield(xapkemul_native_host *host, xapkemul_native_yield_fn yield, void *context)
+{
+    if (!host) return;
+    host->yield = yield;
+    host->yield_context = context;
+}
+
+void xapkemul_native_host_set_vm(xapkemul_native_host *host, xxemul_dex_vm *vm)
+{
+    if (host) host->vm = vm;
 }
 
 void xapkemul_native_host_set_output(xapkemul_native_host *host, xapkemul_host_output output)
@@ -143,11 +172,13 @@ static xxemul_status resolve_import(void *context, xxemul *cpu, const xxemul_elf
                                           "snprintf"};
     native_module *m = (native_module *)context;
     size_t i;
+    int service = -1;
     (void)weak;
     *address = 0;
     if (version && strcmp(version, "LIBC")) return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
     for (i = 0; i < sizeof(allowed) / sizeof(*allowed); ++i)
         if (!strcmp(name, allowed[i])) break;
+    if (info->mode == XXEMUL_MODE_ARM_A64 && (service = native_libc_find(name)) >= 0) i = 0;
     if (i == sizeof(allowed) / sizeof(*allowed)) {
         xapkemul_host_log(&m->host->output, 2, "[native ELF] unsupported Android import: %s%s%s\n", name, version ? "@" : "", version ? version : "");
         return XXEMUL_STATUS_UNSUPPORTED_IMAGE;
@@ -157,12 +188,14 @@ static xxemul_status resolve_import(void *context, xxemul *cpu, const xxemul_elf
             *address = m->imports[i].address;
             return XXEMUL_STATUS_OK;
         }
-    if (m->import_count == NATIVE_IMPORTS) return XXEMUL_STATUS_LIMIT_REACHED;
+    if (m->import_count == (info->mode == XXEMUL_MODE_ARM_A64 ? NATIVE_IMPORTS : 64u) || strlen(name) >= sizeof(m->imports[0].name)) return XXEMUL_STATUS_LIMIT_REACHED;
     m->cpu = cpu;
     m->info = *info;
     strcpy(m->imports[m->import_count].name, name);
+    m->imports[m->import_count].service = service;
     *address = !strcmp(name, "__stack_chk_guard") ? info->auxiliary_address + 0x5000
                : !strcmp(name, "__sF")            ? info->auxiliary_address + 0x5100
+               : info->mode == XXEMUL_MODE_ARM_A64 ? info->auxiliary_address + NATIVE_A64_THUNKS + m->import_count * 16
                                                   : info->auxiliary_address + 0x100 + m->import_count * 16;
     m->imports[m->import_count++].address = *address;
     if (!strcmp(name, "__stack_chk_guard")) return write_word(m, *address, UINT64_C(0x78656d756c230a00), pointer_size(m));
@@ -233,7 +266,14 @@ static xxemul_status prepare_call(native_module *m, uint64_t address, const nati
         xxemul_arm_state state;
         memset(&state, 0, sizeof(state));
         if (m->info.mode == XXEMUL_MODE_ARM_A64) {
-            uint64_t sp = (top - (count > 8 ? (count - 8) * 8 : 0)) & ~UINT64_C(15);
+            uint64_t sp;
+            if (m->active) { /* called back while a frame of this library is live */
+                xxemul_arm_state outer;
+                if ((status = xxemul_get_arm_state(m->cpu, &outer)) != XXEMUL_STATUS_OK) return status;
+                if (outer.sp < m->info.stack_address + 4096 || outer.sp > top) return XXEMUL_STATUS_ADDRESS_FAULT;
+                top = (outer.sp - 256) & ~UINT64_C(15);
+            }
+            sp = (top - (count > 8 ? (count - 8) * 8 : 0)) & ~UINT64_C(15);
             state.pc = address;
             state.sp = sp;
             state.gpr[30] = m->sentinel;
@@ -366,6 +406,178 @@ static int supported_version(uint64_t version)
 {
     return version == 0x10001 || version == 0x10002 || version == 0x10004 || version == 0x10006;
 }
+/* ---- JNI functions of an AArch64 library ---------------------------------- *
+ * References are DEX heap handles, jclass is a Class object and jmethodID is a
+ * DEX method index plus one. Handles stay valid, so reference bookkeeping has
+ * nothing to do. */
+static const char jni_types[] = "LZBCSIJFD";
+static xxemul_status jni_text(native_module *m, uint64_t at, char *out, size_t capacity)
+{
+    size_t i;
+    for (i = 0; i < capacity; ++i) {
+        xxemul_status status = xxemul_read_memory(m->cpu, at + i, out + i, 1);
+        if (status != XXEMUL_STATUS_OK) return status;
+        if (!out[i]) return XXEMUL_STATUS_OK;
+    }
+    return XXEMUL_STATUS_LIMIT_REACHED;
+}
+static xxemul_status jni_find_method(native_module *m, const uint64_t a[8], int is_static, uint64_t *value)
+{
+    char name[256], prototype[1024];
+    const xxemul_dex_program *program = xxemul_dex_vm_program(m->host->vm);
+    const char *type = xxemul_dex_vm_class_descriptor(m->host->vm, (uint32_t)a[1]);
+    size_t i, found = SIZE_MAX;
+    xxemul_status status;
+    if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if ((status = jni_text(m, a[2], name, sizeof(name))) != XXEMUL_STATUS_OK || (status = jni_text(m, a[3], prototype, sizeof(prototype))) != XXEMUL_STATUS_OK) return status;
+    if (!is_static) found = xxemul_dex_vm_find_virtual_method(m->host->vm, type, name, prototype);
+    for (i = 0; found == SIZE_MAX && i < xxemul_dex_method_count(program); ++i) {
+        const xxemul_dex_method_info *method = xxemul_dex_method_info_at(program, i);
+        if (method->is_defined && !!(method->access_flags & 8u) == is_static && !strcmp(method->class_descriptor, type) && !strcmp(method->name, name) &&
+            !strcmp(method->prototype, prototype))
+            found = i;
+    }
+    if (found == SIZE_MAX) {
+        char message[1400];
+        snprintf(message, sizeof(message), "%s->%s%s", type, name, prototype);
+        return xxemul_dex_vm_throw_new(m->host->vm, "Ljava/lang/NoSuchMethodError;", message);
+    }
+    *value = found + 1;
+    return XXEMUL_STATUS_OK;
+}
+static xxemul_status jni_call_method(native_module *m, const uint64_t a[8], int is_static, int form, uint64_t *value)
+{
+    const xxemul_dex_program *program = xxemul_dex_vm_program(m->host->vm);
+    const xxemul_dex_method_info *method;
+    uint32_t words[2 + 2 * NATIVE_ARGS];
+    size_t count = 0, index = (size_t)a[2] - 1, first = is_static ? 0 : 1;
+    xxemul_dex_value result;
+    xxemul_status status;
+    if (!a[2] || a[2] > xxemul_dex_method_count(program)) return XXEMUL_STATUS_ADDRESS_FAULT;
+    method = xxemul_dex_method_info_at(program, index);
+    if (!!(method->access_flags & 8u) != is_static) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if (!is_static) {
+        const char *type = xxemul_dex_vm_object_type(m->host->vm, (uint32_t)a[1]);
+        size_t target;
+        if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
+        words[0] = (uint32_t)a[1];
+        if (!(method->access_flags & 2u) && (target = xxemul_dex_vm_find_virtual_method(m->host->vm, type, method->name, method->prototype)) != SIZE_MAX) index = target;
+    }
+    status = native_libc_words(m->libc, m->cpu, method->prototype, form, 3, a[3], words + first, sizeof(words) / sizeof(*words) - first, &count);
+    if (status != XXEMUL_STATUS_OK) return status;
+    status = xxemul_dex_vm_call(m->host->vm, index, words, count + first, &result);
+    *value = result.value;
+    return status;
+}
+static xxemul_status jni_array_region(native_module *m, const uint64_t a[8], char type, int write)
+{
+    xxemul_dex_vm *vm = m->host->vm;
+    const char *descriptor = xxemul_dex_vm_object_type(vm, (uint32_t)a[1]);
+    int32_t start = (int32_t)a[2], count = (int32_t)a[3];
+    size_t length, width = strchr("ZB", type) ? 1 : strchr("CS", type) ? 2 : strchr("IF", type) ? 4 : 8, done;
+    uint8_t buffer[4096];
+    xxemul_status status;
+    if (!descriptor || descriptor[0] != '[' || descriptor[1] != type || descriptor[2]) return XXEMUL_STATUS_ADDRESS_FAULT;
+    if ((status = xxemul_dex_vm_array_length(vm, (uint32_t)a[1], &length)) != XXEMUL_STATUS_OK) return status;
+    if (start < 0 || count < 0 || (size_t)start > length || (size_t)count > length - (size_t)start)
+        return xxemul_dex_vm_throw_new(vm, "Ljava/lang/ArrayIndexOutOfBoundsException;", "JNI array region");
+    for (done = 0; done < (size_t)count;) {
+        size_t chunk = sizeof(buffer) / width;
+        if (chunk > (size_t)count - done) chunk = (size_t)count - done;
+        if (write) {
+            if ((status = xxemul_read_memory(m->cpu, a[4] + done * width, buffer, chunk * width)) != XXEMUL_STATUS_OK) return status;
+            status = xxemul_dex_vm_write_array(vm, (uint32_t)a[1], (size_t)start + done, buffer, chunk);
+        } else {
+            if ((status = xxemul_dex_vm_read_array(vm, (uint32_t)a[1], (size_t)start + done, buffer, chunk)) != XXEMUL_STATUS_OK) return status;
+            status = xxemul_write_memory(m->cpu, a[4] + done * width, buffer, chunk * width);
+        }
+        if (status != XXEMUL_STATUS_OK) return status;
+        done += chunk;
+    }
+    return XXEMUL_STATUS_OK;
+}
+static xxemul_status run_jni(native_module *m, unsigned slot, int *handled)
+{
+    xxemul_dex_vm *vm = m->host->vm;
+    xxemul_arm_state s;
+    uint64_t value = 0;
+    uint32_t reference = 0;
+    char text[1024];
+    int floating = 0; /* the result is in v0: 1 float, 2 double */
+    xxemul_status status = xxemul_get_arm_state(m->cpu, &s);
+    const uint64_t *a = s.gpr;
+    *handled = 0;
+    if (status != XXEMUL_STATUS_OK || !vm || a[0] != m->jni) return status;
+    *handled = 1;
+    if (slot == 6) { /* FindClass */
+        size_t length;
+        if ((status = jni_text(m, a[1], text + 1, sizeof(text) - 2)) != XXEMUL_STATUS_OK) return status;
+        length = strlen(text + 1);
+        if (text[1] != '[') {
+            text[0] = 'L';
+            text[length + 1] = ';';
+            text[length + 2] = 0;
+        }
+        status = xxemul_dex_vm_class_object(vm, text[1] == '[' ? text + 1 : text, &reference);
+        value = reference;
+    } else if (slot == 14) { /* ThrowNew */
+        const char *type = xxemul_dex_vm_class_descriptor(vm, (uint32_t)a[1]);
+        if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
+        text[0] = 0;
+        if (a[2]) {
+            size_t i;
+            for (i = 0; i + 1 < sizeof(text); ++i) {
+                if ((status = xxemul_read_memory(m->cpu, a[2] + i, text + i, 1)) != XXEMUL_STATUS_OK) return status;
+                if (!text[i]) break;
+            }
+            text[i] = 0;
+        }
+        status = xxemul_dex_vm_throw_new(vm, type, a[2] ? text : NULL);
+    } else if (slot == 13) xxemul_dex_vm_set_exception(vm, (uint32_t)a[1]); /* Throw */
+    else if (slot == 15) value = xxemul_dex_vm_exception(vm);
+    else if (slot == 17) xxemul_dex_vm_set_exception(vm, 0);
+    else if (slot == 19 || slot == 20 || slot == 22 || slot == 23 || slot == 26) value = slot == 20 ? a[1] : 0; /* local frames, Delete*Ref */
+    else if (slot == 21 || slot == 25) value = a[1]; /* New*Ref */
+    else if (slot == 24) value = (uint32_t)a[1] == (uint32_t)a[2];
+    else if (slot == 31) { /* GetObjectClass */
+        const char *type = xxemul_dex_vm_object_type(vm, (uint32_t)a[1]);
+        if (!type) return XXEMUL_STATUS_ADDRESS_FAULT;
+        status = xxemul_dex_vm_class_object(vm, type, &reference);
+        value = reference;
+    } else if (slot == 33 || slot == 113) status = jni_find_method(m, a, slot == 113, &value);
+    else if ((slot >= 34 && slot <= 63) || (slot >= 114 && slot <= 143)) { /* Call[Static]<Type>Method, V, A */
+        int is_static = slot >= 114;
+        unsigned kind = (slot - (is_static ? 114 : 34)) / 3;
+        status = jni_call_method(m, a, is_static, (int)((slot - (is_static ? 114 : 34)) % 3), &value);
+        if (kind < 9 && jni_types[kind] == 'F') floating = 1;
+        else if (kind < 9 && jni_types[kind] == 'D') floating = 2;
+    } else if (slot == 167) { /* NewStringUTF */
+        if (a[1]) {
+            if ((status = jni_text(m, a[1], text, sizeof(text))) != XXEMUL_STATUS_OK) return status;
+            status = xxemul_dex_vm_new_string(vm, text, &reference);
+            value = reference;
+        }
+    } else if (slot == 171) { /* GetArrayLength */
+        size_t length;
+        status = xxemul_dex_vm_array_length(vm, (uint32_t)a[1], &length);
+        value = length;
+    } else if (slot >= 175 && slot <= 182) { /* New<Type>Array */
+        char descriptor[3] = {'[', jni_types[slot - 174], 0};
+        if ((int32_t)a[1] < 0) status = xxemul_dex_vm_throw_new(vm, "Ljava/lang/NegativeArraySizeException;", NULL);
+        else status = xxemul_dex_vm_new_array(vm, descriptor, (size_t)(uint32_t)a[1], &reference);
+        value = reference;
+    } else if (slot >= 199 && slot <= 214) status = jni_array_region(m, a, jni_types[(slot - 199) % 8 + 1], slot >= 207);
+    else if (slot == 228) value = xxemul_dex_vm_exception(vm) != 0;
+    else *handled = 0;
+    if (status != XXEMUL_STATUS_OK) xapkemul_host_log(&m->host->output, 2, "[native ELF] JNI function %u failed: %s\n", slot, xxemul_status_string(status));
+    if (status != XXEMUL_STATUS_OK || !*handled) return status;
+    if (floating) {
+        memset(s.v[0], 0, 16);
+        memcpy(s.v[0], &value, floating == 1 ? 4 : 8);
+    } else s.gpr[0] = value;
+    s.pc = s.gpr[30];
+    return xxemul_set_arm_state(m->cpu, &s);
+}
 static xxemul_status run_service(native_module *m, uint64_t pc, int *handled)
 {
     uint64_t a[4] = {0}, value = 0, base = m->info.auxiliary_address;
@@ -373,6 +585,23 @@ static xxemul_status run_service(native_module *m, uint64_t pc, int *handled)
     size_t i;
     xxemul_status status;
     *handled = 0;
+    if (pc < base || pc >= base + NATIVE_A64_HEAP) return XXEMUL_STATUS_OK;
+    if (m->libc) {
+        i = (size_t)(pc - base - NATIVE_A64_THUNKS) / 16;
+        if (native_libc_owns(m->libc, pc)) {
+            *handled = 1;
+            return native_libc_call(m->libc, m->cpu, -1);
+        }
+        if (pc >= base + NATIVE_A64_THUNKS && i < m->import_count && pc == m->imports[i].address) {
+            if (m->imports[i].service >= 0) {
+                *handled = 1;
+                return native_libc_call(m->libc, m->cpu, m->imports[i].service);
+            }
+        } else if (pc >= base + 0x800 && pc < base + 0x800 + NATIVE_JNI_SLOTS * 16 && !((pc - base - 0x800) % 16) && pc != base + 0x800 + 4 * 16) {
+            status = run_jni(m, (unsigned)((pc - base - 0x800) / 16), handled);
+            if (status != XXEMUL_STATUS_OK || *handled) return status;
+        }
+    }
     for (i = 0; i < m->import_count; ++i)
         if (pc == m->imports[i].address) name = m->imports[i].name;
     if (!name && !(pc >= base + 0x800 && pc < base + 0x800 + NATIVE_JNI_SLOTS * 16 && !((pc - base - 0x800) % 16)) &&
@@ -446,14 +675,23 @@ static xxemul_status run_service(native_module *m, uint64_t pc, int *handled)
 static xxemul_status native_call(xapkemul_native_host *host, native_module *m, uint64_t address, const native_argument *args, size_t count, int wide_return,
                                  uint64_t *value)
 {
-    uint64_t start = host->steps;
-    xxemul_status status = prepare_call(m, address, args, count);
+    uint64_t start = host->steps, slice = 0, limit = host->max_steps;
+    xxemul_arm_state outer;
+    int fast = m->libc && !host->trace_fn && !host->trace;
+    xxemul_status status = XXEMUL_STATUS_OK;
+    if (m->libc) limit = host->yield ? UINT64_MAX : start + NATIVE_A64_STEPS;
+    if (m->active) {
+        if (!m->libc) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+        status = xxemul_get_arm_state(m->cpu, &outer);
+    }
+    if (status == XXEMUL_STATUS_OK) status = prepare_call(m, address, args, count);
+    ++m->active;
     while (status == XXEMUL_STATUS_OK) {
         uint64_t pc;
         int handled = 0;
         status = xxemul_get_current_address(m->cpu, &pc);
         if (status != XXEMUL_STATUS_OK || pc == m->sentinel) break;
-        if (host->steps == host->max_steps) {
+        if (host->steps >= limit) {
             status = XXEMUL_STATUS_LIMIT_REACHED;
             break;
         }
@@ -465,10 +703,33 @@ static xxemul_status native_call(xapkemul_native_host *host, native_module *m, u
             xapkemul_host_log(&host->output, 1, "[native trace] 0x%" PRIx64 " %s\n", pc, text);
         }
         status = run_service(m, pc, &handled);
-        if (status == XXEMUL_STATUS_OK && !handled) status = xxemul_step(m->cpu, NULL);
-        ++host->steps;
+        if (status == XXEMUL_STATUS_OK && !handled && fast) {
+            /* Service entries and the return address hold zero words, which do
+             * not decode, so the CPU stops there with the pc in place. */
+            uint64_t budget = limit - host->steps, executed = 0;
+            if (budget > NATIVE_SLICE) budget = NATIVE_SLICE;
+            status = xxemul_run(m->cpu, budget, &executed);
+            host->steps += executed;
+            slice += executed;
+            if (status == XXEMUL_STATUS_LIMIT_REACHED && executed) status = XXEMUL_STATUS_OK;
+            else if (status != XXEMUL_STATUS_OK) {
+                uint64_t entry = pc; /* progress into the service page is a call, not a fault */
+                if (xxemul_get_current_address(m->cpu, &pc) == XXEMUL_STATUS_OK && pc != entry && pc >= m->sentinel && pc < m->sentinel + NATIVE_A64_HEAP)
+                    status = XXEMUL_STATUS_OK;
+                else
+                    xapkemul_host_log(&host->output, 2, "[native ELF] stopped at %s+0x%" PRIx64 ": %s\n", m->name, pc - m->info.load_bias, xxemul_status_string(status));
+            }
+            if (status == XXEMUL_STATUS_OK && host->yield && slice >= NATIVE_SLICE) {
+                slice = 0;
+                status = host->yield(host->yield_context);
+            }
+        } else {
+            if (status == XXEMUL_STATUS_OK && !handled) status = xxemul_step(m->cpu, NULL);
+            ++host->steps;
+        }
         if (status != XXEMUL_STATUS_OK) xapkemul_host_log(&host->output, 2, "[native ELF] %s at 0x%" PRIx64 "\n", xxemul_status_string(status), pc);
     }
+    --m->active;
     xapkemul_host_log(&host->output, 1, "[native ELF] instructions: %" PRIu64 "\n", host->steps - start);
     if (status != XXEMUL_STATUS_OK) {
         m->ready = 0;
@@ -492,6 +753,7 @@ static xxemul_status native_call(xapkemul_native_host *host, native_module *m, u
         }
         *value = s.gpr[0];
         if (pointer_size(m) == 4) *value = (uint32_t)*value | (wide_return ? (uint64_t)(uint32_t)s.gpr[1] << 32 : 0);
+        if (m->active) status = xxemul_set_arm_state(m->cpu, &outer);
     } else if (m->info.mode == XXEMUL_MODE_MIPS64 || m->info.mode == XXEMUL_MODE_MIPS64_BE) {
         xxemul_mips64_state s;
         status = xxemul_get_mips64_state(m->cpu, &s);
@@ -548,7 +810,10 @@ void xapkemul_native_host_destroy(xapkemul_native_host *host)
 {
     size_t i;
     if (!host) return;
-    for (i = 0; i < host->module_count; ++i) xxemul_elf_shared_destroy(host->modules[i].elf);
+    for (i = 0; i < host->module_count; ++i) {
+        native_libc_destroy(host->modules[i].libc);
+        xxemul_elf_shared_destroy(host->modules[i].elf);
+    }
     xx_apk_destroy(&host->apk);
     xx_io_close(host->device);
     free(host);
@@ -605,6 +870,11 @@ xxemul_status xapkemul_native_host_load(xapkemul_native_host *host, const char *
     config.import_resolver = resolve_import;
     config.import_context = m;
     config.max_memory_bytes = NATIVE_LIMIT;
+    if (!strcmp(host->abi, "arm64-v8a")) {
+        config.max_memory_bytes = NATIVE_A64_MEMORY;
+        config.auxiliary_bytes = NATIVE_A64_AUXILIARY;
+        config.stack_bytes = NATIVE_A64_STACK;
+    }
     m->elf = xxemul_elf_shared_create(bytes, size, &config, &loaded);
     xx_mem_free(bytes);
     if (!m->elf) {
@@ -620,6 +890,13 @@ xxemul_status xapkemul_native_host_load(xapkemul_native_host *host, const char *
         (!strcmp(host->abi, "mips") && m->info.mode != XXEMUL_MODE_MIPS32) || (!strcmp(host->abi, "mips64") && m->info.mode != XXEMUL_MODE_MIPS64))
         return XXEMUL_STATUS_INVALID_IMAGE;
     if ((status = prepare_jni(m)) != XXEMUL_STATUS_OK) return status;
+    if (m->info.mode == XXEMUL_MODE_ARM_A64) {
+        uint64_t base = m->info.auxiliary_address;
+        m->libc = native_libc_create(&host->output, m->info.load_bias, base + NATIVE_A64_DATA, base + 0x5100, base + NATIVE_A64_HEAP,
+                                     m->info.auxiliary_size - NATIVE_A64_HEAP);
+        if (!m->libc) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        if ((status = native_libc_prepare(m->libc, m->cpu)) != XXEMUL_STATUS_OK) return status;
+    }
     xapkemul_host_log(&host->output, 1, "[native ELF] loaded %s: ABI %s; image 0x%" PRIx64 "; relocations %u; imports %u\n", name, host->abi,
                      m->info.image_address, (unsigned)loaded.relocations, (unsigned)loaded.imports);
     for (i = 0; i < xxemul_elf_shared_initializer_count(m->elf); ++i) {
@@ -700,6 +977,7 @@ xxemul_status xapkemul_native_host_invoke(xapkemul_native_host *host, xxemul_dex
     native_module *m = NULL;
     xxemul_status status;
     if (!host || !(method->access_flags & 0x100u)) return XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION;
+    host->vm = vm;
     if (!end || class_size < 3 || method->class_descriptor[0] != 'L' || method->class_descriptor[class_size - 1] != ';') return XXEMUL_STATUS_INVALID_ARGUMENT;
     if (*p != '(') return XXEMUL_STATUS_INVALID_ARGUMENT;
     for (p = method->prototype + 1; p < end;) {
@@ -789,6 +1067,7 @@ xxemul_status xapkemul_native_host_invoke(xapkemul_native_host *host, xxemul_dex
     xapkemul_host_log(&host->output, 1, "[native ELF] invoke %s at 0x%" PRIx64 "\n", name, address);
     status = native_call(host, m, address, args, n, end[1] == 'J', &value);
     if (status != XXEMUL_STATUS_OK) return status;
+    if (xxemul_dex_vm_exception(vm)) value = 0;
     if (end[1] == 'B') value = (uint32_t)(int32_t)(int8_t)value;
     else if (end[1] == 'S') value = (uint32_t)(int32_t)(int16_t)value;
     else if (end[1] == 'C') value = (uint16_t)value;

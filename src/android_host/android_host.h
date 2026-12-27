@@ -12,6 +12,7 @@ xxemul_status xapkemul_android_host_configure_native(xapkemul_android_host *host
 /* Forwards xapkemul_native_host_set_trace after configure_native; ignored without native support. */
 void xapkemul_android_host_set_native_trace(xapkemul_android_host *host, void (*trace)(void *context, xxemul *cpu), void *context);
 xxemul_status xapkemul_android_host_load_library(xapkemul_android_host *host, const char *name);
+void xapkemul_android_host_set_native_yield(xapkemul_android_host *host, xxemul_status (*yield)(void *context), void *context);
 void xapkemul_android_host_destroy(xapkemul_android_host *host);
 xxemul_status xapkemul_android_host_invoke(void *context, xxemul_dex_vm *vm, const xxemul_dex_method_info *method, const uint32_t *words, size_t count,
                                            xxemul_dex_value *result);

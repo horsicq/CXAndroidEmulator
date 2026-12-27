@@ -19,7 +19,7 @@ static void android_px_fill(guest_machine *g,android_px_rect r,android_px_rect c
 }
 static int android_px_round(float v) { return v>0 ? (int)(v+0.999f) : 0; }
 static int android_px_container(const struct android_view *v)
-{ return v->kind==ANDROID_LINEAR || v->kind==ANDROID_RADIO_GROUP || v->kind==ANDROID_FRAME; }
+{ return android_container(v); }
 static void android_px_locale(const guest_machine *g,char out[6])
 {
     out[0]=g->resource_config.language[0]; out[1]=g->resource_config.language[1]; out[2]=0;
@@ -52,12 +52,12 @@ static android_text_options android_px_text_options(const guest_machine *g,const
 }
 static int android_px_measure(guest_machine *g,size_t index,int horizontal,int available,unsigned depth,int *failed)
 {
-    const struct android_view *v=&g->views[index]; int n=0, pad, limit=android_px_max(1,available);
+    struct android_view *v=&g->views[index]; int n=0, pad, limit=android_px_max(1,available);
     if(depth>=16u) return 0;
     pad=horizontal?(int)(v->padding_left+v->padding_right):(int)(v->padding_top+v->padding_bottom);
     if((horizontal?v->width_mode:v->height_mode)==2u) return (int)(horizontal?v->width_px:v->height_px);
     if(android_px_container(v)) {
-        int along=v->kind!=ANDROID_FRAME && (horizontal != !!v->vertical);
+        int along=v->kind!=ANDROID_FRAME && v->kind!=ANDROID_SCROLL && (horizontal != !!v->vertical);
         for(size_t i=0;i<v->child_count;++i) {
             size_t child=android_text_view_index(g,v->children[i]); int c;
             if(child==SIZE_MAX) continue;
@@ -73,10 +73,18 @@ static int android_px_measure(guest_machine *g,size_t index,int horizontal,int a
         android_px_label(v,label,sizeof(label));
         o=android_px_text_options(g,v,label,horizontal?640:android_px_max(1,available-(int)v->padding_left-(int)v->padding_right),480);
         android_px_locale(g,locale); if(locale[0] && locale[1]) o.locale=locale;
+        /* Long lists measure the same labels for every picture. */
+        uint64_t key=UINT64_C(1469598103934665603); int side=horizontal!=0;
+        for(const char *p=label;*p;++p) key=(key^(unsigned char)*p)*UINT64_C(1099511628211);
+        key=(key^(uint64_t)(uint32_t)o.max_width)*UINT64_C(1099511628211);
+        key=(key^(uint64_t)(uint32_t)(o.font_px*64.0f))*UINT64_C(1099511628211);
+        key=(key^((uint64_t)v->kind<<8|(uint64_t)o.bold<<1|(uint64_t)o.single_line))*UINT64_C(1099511628211)+(uint64_t)(uint32_t)pad+1u;
+        if(v->measured[side].key==key) return v->measured[side].value;
         if(!android_text_measure(&o,&m)) { *failed=1; return android_px_max(pad,1); }
         n=android_px_round(horizontal?m.width:m.height)+pad;
         if(v->kind==ANDROID_BUTTON || v->kind==ANDROID_EDIT || v->kind==ANDROID_TOGGLE || v->kind==ANDROID_SWITCH) n+=horizontal?16:8;
-        return android_px_max(n,1);
+        v->measured[side].key=key; v->measured[side].value=android_px_max(n,1);
+        return v->measured[side].value;
     }
 }
 static void android_px_text(guest_machine *g,const struct android_view *v,android_px_rect text,android_px_rect clip,uint32_t fg,uint32_t *scratch,int *failed)
@@ -105,8 +113,9 @@ static void android_px_layout(guest_machine *g,size_t index,android_px_rect box,
     inner.w=android_px_max(0,box.w-(int)v->padding_left-(int)v->padding_right);
     inner.h=android_px_max(0,box.h-(int)v->padding_top-(int)v->padding_bottom);
     if(android_px_container(v)) {
-        int vertical=v->kind==ANDROID_FRAME || v->vertical, main_size=vertical?inner.h:inner.w, used=0,cursor=0;
-        int bases[16]={0}; float weight=0, remaining_weight; int remaining;
+        int vertical=v->kind==ANDROID_FRAME || v->kind==ANDROID_SCROLL || v->vertical, main_size=vertical?inner.h:inner.w, used=0,cursor=0;
+        int *bases=(int *)calloc(v->child_count+1u,sizeof(*bases)); float weight=0, remaining_weight; int remaining;
+        if(!bases) { *failed=1; return; }
         for(size_t i=0;i<v->child_count;++i) {
             size_t ci=android_text_view_index(g,v->children[i]); struct android_view *c; int available;
             if(ci==SIZE_MAX) continue; c=&g->views[ci];
@@ -118,6 +127,11 @@ static void android_px_layout(guest_machine *g,size_t index,android_px_rect box,
             used+=bases[i]; weight+=c->weight;
         }
         remaining=android_px_max(0,main_size-used); remaining_weight=weight;
+        if(v->kind==ANDROID_SCROLL) {
+            v->scroll_range=android_px_max(0,used-inner.h);
+            v->scroll_y=android_px_max(0,android_px_min(v->scroll_y,v->scroll_range));
+            cursor=-v->scroll_y;
+        }
         if(!vertical && weight==0 && v->gravity) {
             unsigned align=android_resolve_horizontal_gravity(v->gravity,v->rtl)&7u;
             if(align==1u) cursor=remaining/2;
@@ -127,6 +141,8 @@ static void android_px_layout(guest_machine *g,size_t index,android_px_rect box,
             size_t ci=android_text_view_index(g,v->children[i]); struct android_view *c; int main,cross,cross_limit,before,after; android_px_rect child;
             if(ci==SIZE_MAX) continue; c=&g->views[ci]; main=bases[i];
             if(c->weight>0 && remaining_weight>0) { int add=(int)(remaining*c->weight/remaining_weight+0.5f); add=android_px_min(add,remaining); main+=add; remaining-=add; remaining_weight-=c->weight; }
+            /* A scroll view gets the room that is left, not all of its content. */
+            if(vertical && c->kind==ANDROID_SCROLL) main=android_px_max(0,android_px_min(main,main_size-cursor));
             before=vertical?c->margin_top:(v->rtl?c->margin_right:c->margin_left);
             after=vertical?c->margin_bottom:(v->rtl?c->margin_left:c->margin_right);
             cross_limit=android_px_max(0,(vertical?inner.w:inner.h)-(vertical?c->margin_left+c->margin_right:c->margin_top+c->margin_bottom));
@@ -145,6 +161,12 @@ static void android_px_layout(guest_machine *g,size_t index,android_px_rect box,
             }
             if(v->kind!=ANDROID_FRAME) cursor+=main;
             android_px_layout(g,ci,child,android_px_intersect(visible,inner),fg,bg,scratch,depth+1,failed);
+        }
+        free(bases);
+        if(v->kind==ANDROID_SCROLL && v->scroll_range>0) {
+            int thumb=android_px_max(12,(int)((int64_t)inner.h*inner.h/(inner.h+v->scroll_range)));
+            int at=(int)((int64_t)(inner.h-thumb)*v->scroll_y/v->scroll_range);
+            android_px_fill(g,(android_px_rect){inner.x+inner.w-4,inner.y+at,4,thumb},visible,fg);
         }
     } else if(v->kind==ANDROID_SEEKBAR) {
         int start=inner.x+8,end=inner.x+inner.w-8,mid=inner.y+inner.h/2,knob;
