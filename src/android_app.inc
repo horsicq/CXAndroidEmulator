@@ -57,6 +57,12 @@ typedef struct app_worker {
     int cancel, finished;
 } app_worker;
 
+/* Directory listings hold pointers to entries. */
+static void app_entry_free(void *element)
+{
+    xx_fs_entry_free(*(xx_fs_entry_t **)element);
+}
+
 typedef struct app_state {
     app_object **slots;
     size_t slot_count, used, bytes;
@@ -771,15 +777,15 @@ static xxemul_status app_query(guest_machine *guest, const uint32_t *words, xxem
     if (uri->value == APP_URI_CHILDREN) {
         xx_list_t list;
         if (!xx_fs_is_dir(uri->data)) return app_reference(result, 0);
-        if (!xx_list_init(&list, sizeof(xx_fs_entry_t), (xx_elem_free_fn)xx_fs_entry_free)) return XXEMUL_STATUS_OUT_OF_MEMORY;
+        if (!xx_list_init(&list, sizeof(xx_fs_entry_t *), app_entry_free)) return XXEMUL_STATUS_OUT_OF_MEMORY;
         if (xx_fs_list_dir_nofollow(uri->data, &list, XX_FS_SORT_NAME) && xx_list_count(&list)) {
             cursor->paths = calloc(xx_list_count(&list), sizeof(char *));
             for (size_t i = 0; cursor->paths && i < xx_list_count(&list); ++i) {
-                const xx_fs_entry_t *entry = xx_list_at(&list, i);
+                const xx_fs_entry_t *entry = *(xx_fs_entry_t **)xx_list_at(&list, i);
                 if ((cursor->paths[cursor->size] = app_copy(entry->path))) ++cursor->size;
             }
         }
-        xx_list_destroy(&list);
+        xx_list_cleanup(&list);
     } else if (xx_fs_exists(uri->data) && (cursor->paths = calloc(1, sizeof(char *))) && (cursor->paths[0] = app_copy(uri->data))) cursor->size = 1u;
     return app_reference(result, cursor->reference);
 }
@@ -893,10 +899,10 @@ static int app_picker_list(guest_machine *guest)
         if (strcmp(app->directory, "/")) okay = app_picker_view(guest, list, ANDROID_BUTTON, APP_PICK_ENTER, "..", parent && *parent ? parent : "/") != 0;
 #endif
         xx_str_free(parent);
-        if (!okay || !xx_list_init(&entries, sizeof(xx_fs_entry_t), (xx_elem_free_fn)xx_fs_entry_free)) return 0;
+        if (!okay || !xx_list_init(&entries, sizeof(xx_fs_entry_t *), app_entry_free)) return 0;
         (void)xx_fs_list_dir_sorted(app->directory, &entries, XX_FS_SORT_DIRS_FIRST);
         for (size_t i = 0; okay && i < xx_list_count(&entries) && shown < APP_PICKER_ENTRIES; ++i) {
-            const xx_fs_entry_t *entry = xx_list_at(&entries, i);
+            const xx_fs_entry_t *entry = *(xx_fs_entry_t **)xx_list_at(&entries, i);
             int directory = entry->type == XX_FS_ENTRY_DIR;
             char label[1024];
             if (!directory && app->pick_folder) continue;
@@ -905,7 +911,7 @@ static int app_picker_list(guest_machine *guest)
             ++shown;
         }
         if (okay && shown == APP_PICKER_ENTRIES) okay = app_picker_view(guest, list, ANDROID_TEXT, APP_PICK_LABEL, "More entries are not shown", NULL) != 0;
-        xx_list_destroy(&entries);
+        xx_list_cleanup(&entries);
         if (!okay) return 0;
     }
     guest->content_view = root;
